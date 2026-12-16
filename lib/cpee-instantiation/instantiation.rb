@@ -24,6 +24,8 @@ require 'base64'
 require 'uri'
 require 'redis'
 require 'json'
+require 'fileutils'
+require 'set'
 
 require_relative 'utils'
 
@@ -31,6 +33,9 @@ module CPEE
   module Instantiation
 
     SERVER = File.expand_path(File.join(__dir__,'instantiation.xml'))
+
+    RESENDING = Set.new
+    RESENDING_MUTEX = Mutex.new
 
     module Helpers #{{{
 
@@ -159,6 +164,78 @@ module CPEE
         end
       end #}}}
 
+      def callback_settled?(status) #{{{
+        (status >= 200 && status < 300) || status == 404 || status == 410
+      end #}}}
+
+      def put_response(cb,content,type) #{{{
+        params = [ Riddl::Parameter::Complex.new('dataelements','application/json',content) ]
+        params.unshift Riddl::Header.new('CPEE-UPDATE','true') if type == 'update'
+        status, = Riddl::Client.new(cb,nil,:connecttimeout => 5).put params
+        status
+      end #}}}
+
+      def store_response(redis,dir,id,cb,content,type) #{{{
+        path = File.join(dir,id)
+        RESENDING_MUTEX.synchronize do
+          FileUtils.mkdir_p(path)
+          sequence = redis.hincrby("response:#{id}",'sequence',1)
+          File.write(File.join(path,"#{'%06d' % sequence}.#{type}"),content)
+          redis.hset("response:#{id}",'status','unsent','url',cb)
+        end
+      end #}}}
+
+      def next_response(redis,path,id,drop=false) #{{{
+        RESENDING_MUTEX.synchronize do
+          file = Dir.glob('*.{update,final}',base: path).min unless drop
+          if file.nil?
+            redis.del("response:#{id}")
+            FileUtils.rm_rf(path)
+          end
+          file
+        end
+      end #}}}
+
+      def retry_responses(redis,dir,id) #{{{
+        free = RESENDING_MUTEX.synchronize do
+          RESENDING.add?(id)
+        end
+        return unless free
+        begin
+          resend_responses(redis,dir,id)
+        ensure
+          RESENDING_MUTEX.synchronize do
+            RESENDING.delete(id)
+          end
+        end
+      end #}}}
+
+      def resend_responses(redis,dir,id) #{{{
+        cb = redis.hget("response:#{id}",'url')
+        return if cb.nil?
+
+        path = File.join(dir,id)
+        drop = false
+        while f = next_response(redis,path,id,drop)
+          file = File.join(path,f)
+          status = put_response(cb,File.read(file),File.extname(f).delete('.'))
+          return unless callback_settled?(status)
+          drop = status == 404 || status == 410
+          File.delete(file)
+        end
+      end #}}}
+
+      def send_response(redis,dir,cb,content,type) #{{{
+        id = File.basename(cb).gsub(/[^\w-]/,'_')
+        pending = redis.exists?("response:#{id}")
+        unless pending
+          status = put_response(cb,content,type)
+          return if callback_settled?(status)
+        end
+        store_response(redis,dir,id,cb,content,type)
+        retry_responses(redis,dir,id) if pending || status == 503
+      end #}}}
+
     end #}}}
 
     class InstantiateGit < Riddl::Implementation #{{{
@@ -239,9 +316,21 @@ module CPEE
       end
     end #}}}
 
+    class RetryCallback < Riddl::Implementation #{{{
+      include Helpers
+
+      def response
+        retry_responses(@a[0],@a[1],@h['CPEE_CALLBACK_ID']) if @h['CPEE_CALLBACK_ID']
+        nil
+      end
+    end #}}}
+
     class ContinueTask < Riddl::Implementation #{{{
+      include Helpers
+
       def response
         cblist       = @a[1]
+        responses    = @a[2]
         topic        = @p[1].value
         event_name   = @p[2].value
         notification = if @p[3].class === Riddl::Parameter::Simple
@@ -276,15 +365,24 @@ module CPEE
               send[e.qname.name] = CPEE::ValueHelper::parse(e.text)
             end
           end
-          Riddl::Client.new(cb).put Riddl::Parameter::Complex.new('dataelements','application/json',JSON::generate(send))
+          send_response(cblist,responses,cb,JSON::generate(send),'final')
         else
-          Riddl::Client.new(cb).put [
-            Riddl::Header.new('CPEE-UPDATE','true'),
-            Riddl::Parameter::Complex.new('dataelements','application/json',JSON::generate(send))
-          ]
+          send_response(cblist,responses,cb,JSON::generate(send),'update')
         end
       end
 
+    end #}}}
+
+    def self::resend_unsent(redis,dir) #{{{
+      sender = Object.new.extend(Helpers)
+      Dir.glob('*/',base: dir).each do |d|
+        begin
+          sender.retry_responses(redis,dir,File.basename(d))
+        rescue => e
+          puts e.message
+          puts e.backtrace
+        end
+      end
     end #}}}
 
     def self::implementation(opts)
@@ -303,6 +401,10 @@ module CPEE
       opts[:redis_pid]                  ||= 'redis.pid' # use e.g. /var/run/redis.pid if you do global. Look it up in your redis config
       opts[:redis_db_name]              ||= 'redis.rdb' # use e.g. /var/lib/redis.rdb for global stuff. Look it up in your redis config
 
+      opts[:responses]                  ||= 'responses'
+      opts[:responses]                  = File.expand_path(opts[:responses],opts[:basepath])
+      opts[:resend_frequency]           ||= 120
+
       CPEE::redis_connect opts, 'Instantiation'
 
       Proc.new do
@@ -311,23 +413,31 @@ module CPEE
           EM.add_periodic_timer(opts[:watchdog_frequency]) do ### start services
             CPEE::Instantiation::watch_services(opts[:watchdog_start_off],opts[:redis_url],File.join(opts[:basepath],opts[:redis_path]),opts[:redis_db])
           end
+          EM.add_periodic_timer(opts[:resend_frequency]) do
+            EM.defer do
+              CPEE::Instantiation::resend_unsent(opts[:redis],opts[:responses])
+            end
+          end
         end
 
         on resource do
           run InstantiateXML, opts[:cpee], true if post 'xmlsimple'
           on resource 'xml' do
-            run InstantiateXML, opts[:cpee], false if post 'xml'
+            run InstantiateXML, opts[:cpee], false, opts[:self], opts[:redis] if post 'xml'
+            run RetryCallback, opts[:redis], opts[:responses] if head
           end
           on resource 'url' do
             run InstantiateUrl, opts[:cpee], opts[:self], opts[:redis], false if post 'url'
             run InstantiateUrl, opts[:cpee], opts[:self], opts[:redis], true  if post 'url_info'
+            run RetryCallback, opts[:redis], opts[:responses] if head
           end
           on resource 'git' do
             run InstantiateGit, opts[:cpee], opts[:self], opts[:redis] if post 'git'
+            run RetryCallback, opts[:redis], opts[:responses] if head
           end
           on resource 'callback' do
             on resource do
-              run ContinueTask, opts[:cpee], opts[:redis] if post
+              run ContinueTask, opts[:cpee], opts[:redis], opts[:responses] if post
             end
           end
         end

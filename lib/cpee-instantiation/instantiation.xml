@@ -132,6 +132,7 @@
     <post in="xmlsimple" out="result"/>
     <resource relative="xml">
       <post in="xml" out="result"/>
+      <head/>
     </resource>
     <resource relative="instance">
       <post in="instance" out="result"/>
@@ -139,9 +140,11 @@
     <resource relative="url">
       <post in="url" out="result"/>
       <post in="url_info" out="result"/>
+      <head/>
     </resource>
     <resource relative="git">
       <post in="git" out="result"/>
+      <head/>
     </resource>
     <resource relative="callback">
       <resource>
